@@ -164,6 +164,13 @@ the morello-generated-tests cover the Morello fixes.
   qtest.
 - `385c7df638` The hobgoblin boards could not start on 10.2.
 
+**Tracing** (tested on CheriBSD and with ChampSim-Cheri, not TestRIG; see
+[SimPoint](#simpoint))
+
+- `8f1144804b` Integer loads and stores done inline by TCG were missing from
+  every trace format. Adds the `champsim` and `champsimcheri` formats, records
+  the authorising capability (including DDC), and adds `-simpoints`.
+
 **Morello** (tested with the morello-generated-tests, not TestRIG)
 
 - `bdb1dd967a` `get_phys_addr_pmsav7_default` gave the wrong protection type
@@ -343,8 +350,9 @@ To see which mode a running QEMU chose, start it with
 
 ### Instruction traces for ChampSim
 
-`-d instr` writes an instruction trace in the format chosen by
-`-cheri-trace-format`:
+QEMU writes an instruction trace in the format chosen by
+`-cheri-trace-format`, either for the whole run (`-d instr`) or only for one
+program, which CheriBSD's `qtrace -u exec -- prog` turns on and off:
 
 | Format | Record | Read by |
 | --- | --- | --- |
@@ -359,9 +367,14 @@ tagged capability the instruction loaded or stored. The two ChampSim formats
 match the ones in
 [Charles-E-Williams/cheribsd](https://github.com/Charles-E-Williams/cheribsd),
 so its ChampSim-Cheri and Tracing-Scripts read them unchanged.
+Tracing-Scripts starts QEMU through the fork's cheribuild; point it at this
+QEMU with `--run-dm-<arch>/use-qemu=custom` and
+`--run-dm-<arch>/custom-qemu-path=.../qemu-system-riscv64xcheri`.
 
 ```sh
-qemu-system-riscv64xcheri ... -d instr -cheri-trace-format champsimcheri -D run.trace
+qemu-system-riscv64xcheri ... -cheri-trace-format champsimcheri -D prog.trace
+# then in the guest:
+qtrace -u exec -- ./prog
 ```
 
 Integer loads and stores used to be missing from every trace format:
@@ -378,7 +391,12 @@ the memory accesses but records no operands.
 a few short traces instead of one huge one. It needs `-smp 1`. There are two
 passes, both started by the SimPoint marker instruction
 (`slti zero, zero, 0x3b`, which `qtrace -s exec` issues) and counting user
-instructions from `start_pc`:
+instructions from `start_pc`. Only the fork's CheriBSD
+([Charles-E-Williams/cheribsd](https://github.com/Charles-E-Williams/cheribsd))
+has `qtrace -s`; build the disk image from it. `start_pc` is a run-time
+address, so link the program statically or turn ASLR off
+(`sysctl kern.elf64.aslr.enable=0 kern.elf64.aslr.pie_enable=0`) and add
+the load base:
 
 ```sh
 # 1. Profile: one basic block vector per interval, for the SimPoint tool.
@@ -393,10 +411,12 @@ qemu-system-riscv64xcheri ... -smp 1 -cheri-trace-format champsimcheri \
 
 - `format=interval` (default) reads SimPoint's own `.simpts` output.
   `format=range` reads `START END` instruction counts. `format=pc` reads
-  `PC COUNT` pairs: a window starts when PC executes for the COUNT-th time,
-  counted from 0 as the fork's `pc_counter` plugin writes it.
+  `PC COUNT` pairs: a window starts at the execution of PC that has COUNT
+  earlier executions (so `COUNT` 0 is the first), as the fork's
+  `pc_counter` plugin writes it.
 - `filter=process` (default) counts only the process whose page table was
-  live at `start_pc`. Use `filter=none` for bare-metal code.
+  live at `start_pc`. Use `filter=none` for bare-metal code, where the
+  capability snapshot below is empty because there is no page table to walk.
 - Counting runs at full speed: an inline countdown is charged per
   translation block and exits only at a window edge. Windows begin on the
   exact instruction, warmup included.
@@ -406,12 +426,23 @@ qemu-system-riscv64xcheri ... -smp 1 -cheri-trace-format champsimcheri \
 - `slti zero, zero, 0x3e` stops counting early and closes the BBV or trace
   file. The guest keeps running.
 
+Tested end to end on CheriBSD built from the fork (`riscv64-purecap`): a
+user-mode `champsimcheri` trace, a BBV profile with `filter=process`, and
+three traced windows. Each window began on its exact instruction and opened
+with the process's tagged capabilities (35,821 for the test program). ChampSim-Cheri
+loaded every window and found no untagged or out-of-bounds authorising
+capability. On that image `cheribsdtest-purecap -a` gives `passed 297,
+expectedly failed 9` and `cheribsdtest-hybrid -a` `passed 148, expectedly
+failed 51`, with tracing off. These differ from the counts under "Boot
+CheriBSD" because the fork's CheriBSD has fewer tests.
+
 ## Not done yet
 
 - Rebasing onto QEMU 11.
 - Instruction-level testing of Morello (TestRIG has no Morello model), and
   booting CheriBSD for Morello.
 - Making vector CHERI-aware, which is needed before it can be enabled.
+- Register operands and branch types in Morello's ChampSim traces.
 - Testing `riscv64cheristd`: it needs CheriBSD for `riscv64zcheri093-purecap`
   and a Sail model of the 0.9.3 standard
   (CHERI-Alliance/sail-riscv, branch `cheri-0.9.3`).
