@@ -385,6 +385,11 @@ struct TCGContext {
     int nb_ops;
     TCGType addr_type;            /* TCG_TYPE_I32 or TCG_TYPE_I64 */
     TCGBar guest_mo;
+    /*
+     * True while translating a TB that logs instructions (set by
+     * translator_loop); gates memory-access logging in tcg-op-ldst.c.
+     */
+    bool log_instr_enabled;
 
     TCGRegSet reserved_regs;
     intptr_t current_frame_offset;

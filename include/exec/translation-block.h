@@ -88,6 +88,7 @@ struct TranslationBlock {
 #define CF_NOIRQ         0x00010000 /* Generate an uninterruptible TB */
 #define CF_PCREL         0x00020000 /* Opcodes in TB are PC-relative */
 #define CF_BP_PAGE       0x00040000 /* Breakpoint present in code page */
+#define CF_SIMPOINT_COUNTDOWN 0x00200000 /* SimPoint inline countdown */
 #define CF_LOG_INSTR     0x00400000 /* Generate calls to instruction tracing */
 #define CF_CLUSTER_MASK  0xff000000 /* Top 8 bits are cluster ID */
 #define CF_CLUSTER_SHIFT 24
@@ -99,6 +100,14 @@ struct TranslationBlock {
     /* size of target code for this block (1 <= size <= TARGET_PAGE_SIZE) */
     uint16_t size;
     uint16_t icount;
+    /*
+     * SimPoint: translated with the inline countdown (and the built-in BBV
+     * add). The whole TB is charged at entry, so an exit part-way through
+     * gives back what did not retire (see cpu_restore_state_from_tb).
+     */
+    bool simpoint_countdown;
+    /* Instructions charged at entry (retired ones only, see translator). */
+    uint16_t simpoint_charge;
 
     struct tb_tc tc;
 
@@ -152,6 +161,9 @@ struct TranslationBlock {
     uintptr_t jmp_list_head;
     uintptr_t jmp_list_next[2];
     uintptr_t jmp_dest[2];
+
+    /* SimPoint built-in BBV: this TB's counter cell (log_instr.c), or NULL. */
+    void *simpoint_bbv_cell;
 };
 
 /* The alignment given to TranslationBlock during allocation. */

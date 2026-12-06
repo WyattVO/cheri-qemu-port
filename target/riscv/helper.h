@@ -100,7 +100,11 @@ DEF_HELPER_3(scss, tl, env, i32, i32)
 
 #ifdef CONFIG_TCG_LOG_INSTR
 DEF_HELPER_FLAGS_3(riscv_log_gpr_write, TCG_CALL_NO_RWG, void, env, i32, tl)
-DEF_HELPER_FLAGS_4(riscv_log_instr, TCG_CALL_NO_RWG, void, env, tl, i32, i32)
+DEF_HELPER_FLAGS_5(riscv_log_instr, TCG_CALL_NO_RWG, void, env, tl, i32, i32, i64)
+DEF_HELPER_FLAGS_1(riscv_log_branch_taken, TCG_CALL_NO_RWG, void, env)
+#ifdef TARGET_CHERI
+DEF_HELPER_FLAGS_1(riscv_log_auth_ddc, TCG_CALL_NO_RWG, void, env)
+#endif
 #endif
 
 /* Bitmanip */

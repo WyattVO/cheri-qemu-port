@@ -2068,6 +2068,86 @@ static void raise_mmu_exception(CPURISCVState *env, target_ulong address,
     env->two_stage_indirect_lookup = two_stage_indirect;
 }
 
+#ifdef TARGET_RISCV64
+/* Physical address in a PTE (bits CHERI uses above the PPN are masked). */
+static inline hwaddr riscv_pte_to_pa(target_ulong pte)
+{
+    return ((pte & (target_ulong)PTE_PPN_MASK) >> PTE_PPN_SHIFT)
+           << TARGET_PAGE_BITS;
+}
+
+/* Report each 4 KiB page of the (super)page leaf @pte at @va. */
+static void riscv_user_leaf(target_ulong pte, int level, target_ulong va,
+                            riscv_user_page_cb cb, void *opaque)
+{
+    hwaddr pa = riscv_pte_to_pa(pte);
+    target_ulong npages = (target_ulong)1 << (9 * level);
+
+    if (!(pte & PTE_U)) {
+        return;
+    }
+    for (target_ulong p = 0; p < npages; p++) {
+        cb(opaque, va + p * TARGET_PAGE_SIZE, pa + p * TARGET_PAGE_SIZE);
+    }
+}
+
+static void riscv_walk_user_ptes(CPUState *cs, hwaddr table, int level,
+                                 target_ulong va_base, int first, int count,
+                                 riscv_user_page_cb cb, void *opaque)
+{
+    int shift = TARGET_PAGE_BITS + 9 * level;
+
+    for (int i = first; i < first + count; i++) {
+        target_ulong pte = address_space_ldq(cs->as, table + i * 8,
+                                             MEMTXATTRS_UNSPECIFIED, NULL);
+        target_ulong va = va_base | ((target_ulong)i << shift);
+
+        if (!(pte & PTE_V)) {
+            continue;
+        }
+        if (pte & (PTE_R | PTE_W | PTE_X)) {
+            riscv_user_leaf(pte, level, va, cb, opaque);
+        } else if (level > 0) {
+            riscv_walk_user_ptes(cs, riscv_pte_to_pa(pte), level - 1, va,
+                                 0, 1 << 9, cb, opaque);
+        }
+    }
+}
+
+/*
+ * Call @cb for every 4 KiB user page (PTE_U leaf at any level; superpages
+ * are split into 4 KiB pages) mapped by the current satp, in ascending VA
+ * order. Only the lower (user) half of the address space is walked. Used by
+ * the SimPoint capability snapshot. Returns false if paging is off or the
+ * translation mode is not supported.
+ */
+bool riscv_cpu_for_each_user_page(CPURISCVState *env, riscv_user_page_cb cb,
+                                  void *opaque)
+{
+    CPUState *cs = env_cpu(env);
+    int levels;
+
+    switch (get_field(env->satp, SATP64_MODE)) {
+    case VM_1_10_SV39:
+        levels = 3;
+        break;
+    case VM_1_10_SV48:
+        levels = 4;
+        break;
+    case VM_1_10_SV57:
+        levels = 5;
+        break;
+    default:
+        return false;
+    }
+    /* User half: root entries whose VA has the sign bit clear. */
+    riscv_walk_user_ptes(cs, (hwaddr)(env->satp & SATP64_PPN)
+                                 << TARGET_PAGE_BITS,
+                         levels - 1, 0, 0, 1 << 8, cb, opaque);
+    return true;
+}
+#endif /* TARGET_RISCV64 */
+
 hwaddr riscv_cpu_get_phys_page_debug(CPUState *cs, vaddr addr)
 {
     RISCVCPU *cpu = RISCV_CPU(cs);

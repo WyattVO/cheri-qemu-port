@@ -44,6 +44,81 @@ bool translator_io_start(DisasContextBase *db)
     return true;
 }
 
+#ifdef CONFIG_TCG_LOG_INSTR
+/*
+ * SimPoint COUNTING mode (see include/exec/log_instr.h). Like icount, the
+ * TB's instruction count is subtracted from qemu_simpoint_countdown up front
+ * (the immediate is patched in gen_tb_end once the count is known) and the
+ * TB exits with TB_EXIT_REQUESTED before executing anything if the countdown
+ * would go negative. Both checks run before either counter is stored, so an
+ * exit never counts a TB that did not execute.
+ *
+ * With -simpoints bbv=, the TB also adds its count to its BBV counter cell,
+ * masked with qemu_simpoint_bbv_mask (all ones only while counting our
+ * program), so nothing calls out of generated code.
+ */
+typedef struct {
+    TCGOp *countdown_sub;   /* sub whose immediate is the charge */
+    TCGOp *bbv_and;         /* and whose immediate is the charge */
+} SimpointGen;
+
+static TCGv_ptr simpoint_host_ptr(void *p)
+{
+#if UINTPTR_MAX == UINT32_MAX
+    return (TCGv_ptr)tcg_constant_i32((intptr_t)p);
+#else
+    return (TCGv_ptr)tcg_constant_i64((intptr_t)p);
+#endif
+}
+
+static void gen_simpoint_check(SimpointGen *sg)
+{
+    TCGv_i32 countdown = tcg_temp_new_i32();
+    TCGv_ptr p = simpoint_host_ptr(&qemu_simpoint_countdown);
+
+    tcg_gen_ld_i32(countdown, p, 0);
+    tcg_gen_sub_i32(countdown, countdown, tcg_constant_i32(0));
+    sg->countdown_sub = tcg_last_op();
+    if (!tcg_ctx->exitreq_label) {
+        tcg_ctx->exitreq_label = gen_new_label();
+    }
+    tcg_gen_brcondi_i32(TCG_COND_LT, countdown, 0, tcg_ctx->exitreq_label);
+    tcg_gen_st_i32(countdown, p, 0);
+}
+
+static void gen_simpoint_bbv(SimpointGen *sg, vaddr pc)
+{
+#if TCG_TARGET_REG_BITS == 64
+    uint64_t *ctr = qemu_simpoint_bbv_counter(pc);
+
+    if (ctr) {
+        TCGv_i64 inc = tcg_temp_new_i64();
+        TCGv_i64 val = tcg_temp_new_i64();
+        TCGv_ptr ctr_p = simpoint_host_ptr(ctr);
+
+        tcg_gen_ld_i64(inc, simpoint_host_ptr(&qemu_simpoint_bbv_mask), 0);
+        tcg_gen_and_i64(inc, inc, tcg_constant_i64(0));
+        sg->bbv_and = tcg_last_op();
+        tcg_gen_ld_i64(val, ctr_p, 0);
+        tcg_gen_add_i64(val, val, inc);
+        tcg_gen_st_i64(val, ctr_p, 0);
+    }
+#endif
+}
+
+static void gen_simpoint_patch(SimpointGen *sg, int charge)
+{
+    if (sg->countdown_sub) {
+        tcg_set_insn_param(sg->countdown_sub, 2,
+                           tcgv_i32_arg(tcg_constant_i32(charge)));
+    }
+    if (sg->bbv_and) {
+        tcg_set_insn_param(sg->bbv_and, 2,
+                           tcgv_i64_arg(tcg_constant_i64(charge)));
+    }
+}
+#endif /* CONFIG_TCG_LOG_INSTR */
+
 static TCGOp *gen_tb_start(DisasContextBase *db, uint32_t cflags)
 {
     TCGv_i32 count = NULL;
@@ -132,7 +207,9 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     TCGOp *icount_start_insn;
     TCGOp *first_insn_start = NULL;
     bool plugin_enabled;
+    vaddr last_pc = pc;     /* PC of the last instruction translated */
 #ifdef CONFIG_TCG_LOG_INSTR
+    SimpointGen simpoint_gen = { 0 };
     /*
      * Cache whether we are logging instructions in this tb
      * This assumes that the TCG buffer will be flushed on instruction
@@ -148,6 +225,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     db->is_jmp = DISAS_NEXT;
     db->num_insns = 0;
     db->max_insns = *max_insns;
+    db->simpoint_retire_limit = -1;
 #ifdef TARGET_CHERI
     db->pcc_base = tb->pcc_base;
     db->pcc_top = tb->pcc_top;
@@ -176,10 +254,27 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
      * log level changes.
      */
     db->log_instr_enabled = log_instr_enabled;
+    /* Lets generic code (tcg-op-ldst.c) gate memory-access logging. */
+    tcg_ctx->log_instr_enabled = log_instr_enabled;
 #endif /* CONFIG_TCG_LOG_INSTR */
 
     /* Start translating.  */
     icount_start_insn = gen_tb_start(db, cflags);
+#ifdef CONFIG_TCG_LOG_INSTR
+    /*
+     * SimPoint COUNTING: user-mode TBs carry the inline countdown. The
+     * privilege level is part of the TB flags and CF_SIMPOINT_COUNTDOWN of
+     * the lookup key, so deciding this at translation time is safe.
+     */
+    tb->simpoint_bbv_cell = NULL;
+    tb->simpoint_charge = 0;
+    tb->simpoint_countdown =
+        qemu_simpoint_tb_needs_countdown(cpu_env(cpu), cflags);
+    if (tb->simpoint_countdown) {
+        gen_simpoint_check(&simpoint_gen);
+        gen_simpoint_bbv(&simpoint_gen, pc);
+    }
+#endif
 #ifdef CONFIG_DEBUG_TCG
     // On TB entry pc is up-to-date.
     if (_pc_is_current) {
@@ -199,8 +294,10 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     // Each target must reserve one bit in tb->flags as the "PCC valid" flag.
     if (unlikely((tb->cheri_flags & TB_FLAG_CHERI_PCC_EXECUTABLE) !=
                  TB_FLAG_CHERI_PCC_EXECUTABLE)) {
+        translator_note_unretired(db);
         gen_helper_raise_exception_pcc_perms(tcg_env);
     } else if (unlikely(!in_pcc_bounds(db, db->pc_next))) {
+        translator_note_unretired(db);
         gen_raise_pcc_violation(db, db->pc_next, 0);
     }
 #endif
@@ -234,6 +331,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
          * done next -- either exiting this loop or locate the start of
          * the next instruction.
          */
+        last_pc = db->pc_next;
         ops->translate_insn(db, cpu);
 
         /*
@@ -286,6 +384,24 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
 
     /* Emit code to exit the TB, as indicated by db->is_jmp.  */
     ops->tb_stop(db, cpu);
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (tb->simpoint_countdown) {
+        /*
+         * SimPoint counts retired instructions only: not an instruction
+         * that raises an exception unconditionally, nor what follows it.
+         */
+        int charge = db->num_insns;
+
+        if (db->simpoint_retire_limit >= 0 &&
+            db->simpoint_retire_limit < charge) {
+            charge = db->simpoint_retire_limit;
+        }
+        tb->simpoint_charge = charge;
+        tb->simpoint_bbv_cell = qemu_simpoint_bbv_tb_done(last_pc);
+        gen_simpoint_patch(&simpoint_gen, charge);
+    }
+    tcg_ctx->log_instr_enabled = false;
+#endif
     gen_tb_end(tb, cflags, icount_start_insn, db->num_insns);
 
     /*
@@ -302,6 +418,8 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
     tcg_ctx->emit_before_op = db->insn_start;
     set_can_do_io(db, true);
     tcg_ctx->emit_before_op = NULL;
+
+    (void)last_pc;
 
     /* May be used by disas_log or plugin callbacks. */
     tb->size = db->pc_next - db->pc_first;

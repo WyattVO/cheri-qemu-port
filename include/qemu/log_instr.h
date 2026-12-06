@@ -53,7 +53,11 @@
 typedef enum {
     QLI_FMT_TEXT = 0,
     QLI_FMT_CVTRACE = 1,
-    QLI_FMT_NOP = 2
+    QLI_FMT_NOP = 2,
+    /* ChampSim input_instr records (64 bytes each) */
+    QLI_FMT_CHAMPSIM = 3,
+    /* ChampSim-Cheri cheri_instr records (input_instr + capability info) */
+    QLI_FMT_CHAMPSIMCHERI = 4
 } qemu_log_instr_fmt_t;
 
 extern qemu_log_instr_fmt_t qemu_log_instr_format;
@@ -100,6 +104,85 @@ static inline qemu_log_instr_fmt_t qemu_log_instr_get_format(void)
 
 struct cpu_log_instr_info;
 
+/*
+ * Branch kinds recorded for the ChampSim trace formats. ChampSim infers
+ * the branch type from the registers an instruction reads and writes, so
+ * the emitter uses these to produce the register pattern it expects.
+ */
+typedef enum {
+    BRANCH_DIRECT_JUMP = 0,
+    BRANCH_INDIRECT,
+    BRANCH_CONDITIONAL,
+    BRANCH_DIRECT_CALL,
+    BRANCH_INDIRECT_CALL,
+    BRANCH_RETURN,
+    BRANCH_CJAL,          /* capability-mode direct call */
+    BRANCH_CJALR,         /* capability-mode indirect call */
+    BRANCH_OTHER,         /* control transfer ChampSim has no class for */
+    NOT_BRANCH
+} qemu_log_branch_type_t;
+
+/* Register file of an instruction operand. */
+typedef enum {
+    LOG_REG_TYPE_NONE = 0,
+    LOG_REG_TYPE_GPR = 1,   /* integer register */
+    LOG_REG_TYPE_CAP = 2,   /* CHERI capability register (merged with GPR) */
+    LOG_REG_TYPE_FPR = 3,   /* floating-point register */
+} LogRegType;
+
+typedef struct {
+    uint8_t reg_id;         /* architectural register number */
+    LogRegType type;
+} qemu_log_reg_info;
+
+/*
+ * Instruction operands, packed into 64 bits by the translator at
+ * translation time and recorded with qemu_log_instr_operands():
+ *   bytes 0-3  source registers      (QLI_OP_REG, 0 = none)
+ *   bytes 4-5  destination registers (QLI_OP_REG, 0 = none)
+ *   byte  6    branch type + 1       (0 = not a branch)
+ * A register byte is (LogRegType << 5) | number, so register 0 of a
+ * register file is still distinguishable from "no operand".
+ */
+#define QLI_OP_REG(type, num)   ((uint64_t)((((type) & 3) << 5) | ((num) & 31)))
+#define QLI_OP_REG_TYPE(b)      ((LogRegType)(((b) >> 5) & 3))
+#define QLI_OP_REG_NUM(b)       ((b) & 31)
+#define QLI_OPS_SRC_SHIFT(i)    (8 * (i))
+#define QLI_OPS_DST_SHIFT(i)    (32 + 8 * (i))
+#define QLI_OPS_BRANCH_SHIFT    48
+#define QLI_OPS_NUM_SRC 4
+#define QLI_OPS_NUM_DST 2
+
+/* A SimPoint given as "PC execution-count" (-simpoints format=pc). */
+typedef struct {
+    uint64_t pc;
+    uint64_t execution_count;
+} simpoint_pc_entry_t;
+
+/*
+ * SimPoint configuration parsed from -simpoints (util/log.c).
+ * Windows are in retired user instructions counted from start_pc.
+ */
+typedef struct {
+    GArray *starts;          /* uint64_t: window start */
+    GArray *adjusted_starts; /* uint64_t: start minus warmup */
+    GArray *ends;            /* uint64_t: window end (exclusive) */
+    GArray *pcs;             /* simpoint_pc_entry_t (format=pc) */
+    uint64_t interval;
+    uint64_t start_pc;
+    bool process_filter;     /* filter=process */
+    char *bbv_path;          /* bbv=FILE: BBV profiling run */
+    char *bbv_key;           /* bbvkey=start|end|startend|all */
+} qemu_simpoint_config_t;
+
+extern qemu_simpoint_config_t qemu_simpoint_cfg;
+
+/* True if -simpoints was given (tracing or BBV run). */
+static inline bool qemu_simpoint_configured(void)
+{
+    return qemu_simpoint_cfg.starts != NULL || qemu_simpoint_cfg.pcs != NULL;
+}
+
 typedef union {
     char charv;
     short shortv;
@@ -136,6 +219,8 @@ typedef struct {
     bool starting;
     /* Per-CPU flags */
     int flags;
+    /* Instructions traced in the current PC-based SimPoint window */
+    uint64_t simpoint_insn_count;
 #define QEMU_LOG_INSTR_FLAG_BUFFERED 1
 
     /* Ring buffer of log_instr_info */
@@ -160,6 +245,16 @@ int qemu_log_instr_global_switch(int log_flags);
  * entries will be retained.
  */
 void qemu_log_instr_set_buffer_size(unsigned long buffer_size);
+
+/*
+ * Switch the instruction log to @filename (SimPoint windows), keeping the
+ * log flags, without the per-CPU log-level switch qemu_set_log_filename()
+ * callers otherwise trigger. NULL closes the current file.
+ */
+void qemu_log_switch_file(const char *filename, Error **errp);
+
+/* Parse -simpoints. */
+void qemu_set_simpoints(const char *arg, Error **errp);
 
 #else /* ! CONFIG_TCG_LOG_INSTR */
 #define qemu_log_instr_set_format(fmt) ((void)0)

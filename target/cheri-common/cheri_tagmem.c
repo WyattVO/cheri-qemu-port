@@ -1312,3 +1312,48 @@ bool cheri_tag_get_debug(RAMBlock *ram, ram_addr_t ram_offset)
     bool tag_value = tagmem_get_tag(tagblk, tagblk_index, NULL);
     return tag_value;
 }
+
+/*
+ * Read the tags of the guest-physical page @page_pa (page aligned) for the
+ * SimPoint capability snapshot. On success fills @tags with the page's
+ * TAGS_PER_PAGE tag bits (bit i = granule i), sets *@host to the page's host
+ * memory and returns true. Returns false for non-RAM pages and pages with
+ * no tagged granules. Must be called inside an RCU read-side critical
+ * section.
+ */
+bool cheri_tag_read_phys_page(CPUState *cs, hwaddr page_pa,
+                              unsigned long *tags, uint8_t **host)
+{
+    hwaddr xlat, plen = TARGET_PAGE_SIZE;
+    MemoryRegion *mr = address_space_translate(cs->as, page_pa, &xlat, &plen,
+                                               false, MEMTXATTRS_UNSPECIFIED);
+    uint8_t *ptr;
+    uint64_t first_tag;
+    CheriTagBlock *tagblk;
+    size_t base;
+    bool any = false;
+
+    if (!memory_region_is_ram(mr) || !mr->ram_block ||
+        !mr->ram_block->cheri_tags || plen < TARGET_PAGE_SIZE) {
+        return false;
+    }
+    ptr = qemu_map_ram_ptr(mr->ram_block, xlat);
+    first_tag = qemu_ram_block_host_offset(mr->ram_block, ptr) /
+                CHERI_CAP_SIZE;
+    tagblk = cheri_tag_block(first_tag, mr->ram_block);
+    if (!tagblk) {
+        return false;   /* no tag was ever set in this block */
+    }
+    /* A page's tags never straddle a tag block. */
+    g_assert(CAP_TAGBLK_SIZE % TAGS_PER_PAGE == 0);
+    base = CAP_TAGBLK_IDX(first_tag);
+    bitmap_zero(tags, TAGS_PER_PAGE);
+    for (size_t i = 0; i < TAGS_PER_PAGE; i++) {
+        if (tagmem_get_tag(tagblk, base + i, NULL)) {
+            set_bit(i, tags);
+            any = true;
+        }
+    }
+    *host = ptr;
+    return any;
+}

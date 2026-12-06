@@ -294,8 +294,20 @@ static void gen_set_pc_imm(DisasContext *ctx, target_ulong dest)
     gen_update_pc(ctx, dest - ctx->base.pc_next);
 }
 
+static void generate_exception_nonote(DisasContext *ctx, RISCVException excp)
+{
+    gen_update_pc(ctx, 0);
+    gen_helper_raise_exception(tcg_env, tcg_constant_i32(excp));
+    ctx->base.is_jmp = DISAS_NORETURN;
+}
+
+/*
+ * Raise an exception that the current instruction always takes: the
+ * instruction does not retire, so SimPoint must not charge it.
+ */
 static void generate_exception(DisasContext *ctx, RISCVException excp)
 {
+    translator_note_unretired(&ctx->base);
     gen_update_pc(ctx, 0);
     gen_helper_raise_exception(tcg_env, tcg_constant_i32(excp));
     ctx->base.is_jmp = DISAS_NORETURN;
@@ -314,8 +326,9 @@ static void gen_exception_illegal(DisasContext *ctx)
 
 static void gen_exception_inst_addr_mis(DisasContext *ctx, TCGv target)
 {
+    /* Often on a conditional path: the caller notes it if it is not. */
     tcg_gen_st_tl(target, tcg_env, offsetof(CPURISCVState, badaddr));
-    generate_exception(ctx, RISCV_EXCP_INST_ADDR_MIS);
+    generate_exception_nonote(ctx, RISCV_EXCP_INST_ADDR_MIS);
 }
 
 static void gen_check_branch_target(DisasContext *ctx, target_ulong dest);
@@ -513,8 +526,9 @@ static void _gen_set_gpr(DisasContext *ctx, int reg_num, TCGv t,
 #ifdef CONFIG_TCG_LOG_INSTR
         // Log GPR writes here
         if (qemu_ctx_logging_enabled(ctx)) {
+            /* The value as written, i.e. after any RV32 sign extension. */
             gen_helper_riscv_log_gpr_write(tcg_env, tcg_constant_i32(reg_num),
-                                           t);
+                                           dest_gpr[reg_num]);
         }
 #endif
     }
@@ -549,6 +563,13 @@ static void gen_set_gpri(DisasContext *ctx, int reg_num, target_long imm)
         /* RVFI-DII: report immediate writes too (e.g. lui, li). */
         gen_rvfi_dii_set_field_const_i8(INTEGER, rd_addr, reg_num);
         gen_rvfi_dii_set_field_zext_tl(INTEGER, rd_wdata, dest_gpr[reg_num]);
+#ifdef CONFIG_TCG_LOG_INSTR
+        /* Immediate writes (lui, li, ...) are register writes too. */
+        if (qemu_ctx_logging_enabled(ctx)) {
+            gen_helper_riscv_log_gpr_write(tcg_env, tcg_constant_i32(reg_num),
+                                           dest_gpr[reg_num]);
+        }
+#endif
     }
 }
 
@@ -567,6 +588,8 @@ static void gen_set_gpr128(DisasContext *ctx, int reg_num, TCGv rl, TCGv rh)
 #endif
 
 #ifdef CONFIG_TCG_LOG_INSTR
+static uint64_t riscv_log_operands(DisasContext *ctx, uint32_t insn, int len);
+
 static inline void gen_riscv_log_instr(DisasContext *ctx, uint32_t opcode,
                                        int width)
 {
@@ -574,13 +597,25 @@ static inline void gen_riscv_log_instr(DisasContext *ctx, uint32_t opcode,
         TCGv tpc = tcg_constant_tl(ctx->base.pc_next);
         TCGv_i32 topc = tcg_constant_i32(opcode);
         TCGv_i32 twidth = tcg_constant_i32(width);
+        /* Register operands and branch kind, for the ChampSim formats */
+        TCGv_i64 tops =
+            tcg_constant_i64(riscv_log_operands(ctx, opcode, width));
         // TODO(am2419): bswap opcode if target byte-order != host byte-order
-        gen_helper_riscv_log_instr(tcg_env, tpc, topc, twidth);
+        gen_helper_riscv_log_instr(tcg_env, tpc, topc, twidth, tops);
+    }
+}
+
+/* In the taken path of a conditional branch. */
+static inline void gen_riscv_log_branch_taken(DisasContext *ctx)
+{
+    if (qemu_ctx_logging_enabled(ctx)) {
+        gen_helper_riscv_log_branch_taken(tcg_env);
     }
 }
 
 #else /* ! CONFIG_TCG_LOG_INSTR */
 #define gen_riscv_log_instr(ctx, opcode, width) ((void)0)
+#define gen_riscv_log_branch_taken(ctx) ((void)0)
 #endif /* ! CONFIG_TCG_LOG_INSTR */
 
 #define gen_riscv_log_instr16(ctx, opcode)              \
@@ -814,6 +849,7 @@ static void gen_jal(DisasContext *ctx, int rd, target_ulong imm)
                 target_pc = tcg_temp_new();
                 gen_pc_plus_diff(target_pc, ctx, imm);
             }
+            translator_note_unretired(&ctx->base);
             gen_exception_inst_addr_mis(ctx, target_pc);
             return;
         }
@@ -1162,6 +1198,10 @@ static bool pred_cre(DisasContext *ctx)
     return false;
 #endif
 }
+
+#ifdef CONFIG_TCG_LOG_INSTR
+#include "log_instr_operands.c.inc"
+#endif
 
 static bool pred_zcmp_and_not_capmode(DisasContext *ctx)
 {

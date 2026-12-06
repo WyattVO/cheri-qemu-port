@@ -50,6 +50,18 @@
 
 #include "cheri-helper-utils.h"
 #include "cheri_tagmem.h"
+#include "exec/log_instr.h"
+
+/* Record the capability that authorised this instruction's memory access. */
+static inline void log_auth_cap(CPUArchState *env, const cap_register_t *auth,
+                                uint32_t regnum)
+{
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (qemu_log_instr_enabled(env)) {
+        qemu_log_instr_mem_auth_cap(env, auth, regnum);
+    }
+#endif
+}
 
 #ifndef TARGET_CHERI
 #error "This file should only be compiled for CHERI"
@@ -163,6 +175,7 @@ void CHERI_HELPER_IMPL(ddc_check_bounds(CPUArchState *env, target_ulong addr,
     const cap_register_t *ddc = cheri_get_ddc(env);
     cheri_debug_assert(ddc->cr_tag && cap_is_unsealed(ddc) &&
                        "Should have been checked before bounds!");
+    log_auth_cap(env, ddc, CHERI_EXC_REGNUM_DDC);
     check_cap(env, ddc, 0, addr, CHERI_EXC_REGNUM_DDC, num_bytes,
               /*instavail=*/true, GETPC());
 }
@@ -1369,6 +1382,7 @@ static inline QEMU_ALWAYS_INLINE target_ulong cap_check_common(
     g_assert_not_reached();
 #endif
     const cap_register_t *cbp = get_load_store_base_cap(env, cb);
+    log_auth_cap(env, cbp, cb);
     return cap_check_common_reg(required_perms, env, cb,
                                 cap_get_cursor(cbp) + offset, size,
                                 _host_return_address, cbp, size,
@@ -1422,6 +1436,7 @@ void CHERI_HELPER_IMPL(load_cap_via_cap(CPUArchState *env, uint32_t dstreg,
     GET_HOST_RETPC();
     const cap_register_t *cbp = get_capreg_or_special(env, authreg);
 
+    log_auth_cap(env, cbp, authreg);
     const target_ulong checked_addr =
         cap_check_common_reg(min_perms_for_load(), env, authreg, addr,
                              CHERI_CAP_SIZE, _host_return_address, cbp,
@@ -1436,6 +1451,7 @@ void CHERI_HELPER_IMPL(load_cap_via_ddc(CPUArchState *env, uint32_t dstreg,
 {
     GET_HOST_RETPC();
     const cap_register_t *ddc = cheri_get_ddc(env);
+    log_auth_cap(env, ddc, CHERI_EXC_REGNUM_DDC);
     const target_ulong checked_addr =
         cap_check_common_reg(min_perms_for_load(), env, CHERI_EXC_REGNUM_DDC,
                              cheri_ddc_relative_addr(env, intaddr),
@@ -1451,6 +1467,7 @@ void CHERI_HELPER_IMPL(store_cap_via_cap(CPUArchState *env, uint32_t valreg,
     GET_HOST_RETPC();
     const cap_register_t *cbp = get_capreg_or_special(env, authreg);
 
+    log_auth_cap(env, cbp, authreg);
     const target_ulong checked_addr =
         cap_check_common_reg(min_perms_for_store(env, valreg), env, authreg,
                              addr, CHERI_CAP_SIZE, _host_return_address, cbp,
@@ -1464,10 +1481,12 @@ void CHERI_HELPER_IMPL(store_cap_via_ddc(CPUArchState *env, uint32_t valreg,
                                          target_ulong intaddr))
 {
     GET_HOST_RETPC();
+    const cap_register_t *ddc = cheri_get_ddc(env);
+    log_auth_cap(env, ddc, CHERI_EXC_REGNUM_DDC);
     const target_ulong checked_addr = cap_check_common_reg(
         min_perms_for_store(env, valreg), env, CHERI_EXC_REGNUM_DDC,
         cheri_ddc_relative_addr(env, intaddr), CHERI_CAP_SIZE,
-        _host_return_address, cheri_get_ddc(env), CHERI_CAP_SIZE,
+        _host_return_address, ddc, CHERI_CAP_SIZE,
         raise_unaligned_store_exception);
     store_cap_to_memory(env, valreg, CHERI_EXC_REGNUM_DDC, checked_addr,
                         _host_return_address, true);

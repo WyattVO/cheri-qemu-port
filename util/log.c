@@ -390,6 +390,342 @@ bool qemu_set_log_filename_flags(const char *name, int flags, Error **errp)
     return qemu_set_log_internal(name, true, flags, errp);
 }
 
+#ifdef CONFIG_TCG_LOG_INSTR
+qemu_simpoint_config_t qemu_simpoint_cfg;
+
+/*
+ * Used between SimPoint windows. Unlike qemu_set_log_filename_flags() this
+ * does not run qemu_log_instr_global_switch(), which would put every CPU in
+ * log level ALL. CPU_LOG_INSTR is set so the file is opened. A NULL
+ * @filename closes the current file (if it is not stderr) and leaves the
+ * log closed: qemu_log_trylock() returns NULL until the next switch.
+ */
+void qemu_log_switch_file(const char *filename, Error **errp)
+{
+    if (filename) {
+        qemu_set_log_internal(filename, true, qemu_loglevel | CPU_LOG_INSTR,
+                              errp);
+        return;
+    }
+
+    QEMU_LOCK_GUARD(&global_mutex);
+    if (global_file && global_file != stderr && !log_per_thread) {
+        RCUCloseFILE *r = g_new0(RCUCloseFILE, 1);
+
+        fflush(global_file);
+        r->fd = global_file;
+        qatomic_rcu_set(&global_file, NULL);
+        call_rcu(r, rcu_close_file, rcu);
+    }
+    g_free(global_filename);
+    global_filename = NULL;
+}
+
+static void simpoint_cfg_clear(void)
+{
+    qemu_simpoint_config_t *c = &qemu_simpoint_cfg;
+
+    if (c->starts) {
+        g_array_free(c->starts, TRUE);
+        g_array_free(c->adjusted_starts, TRUE);
+        g_array_free(c->ends, TRUE);
+        c->starts = c->adjusted_starts = c->ends = NULL;
+    }
+    if (c->pcs) {
+        g_array_free(c->pcs, TRUE);
+        c->pcs = NULL;
+    }
+}
+
+static void simpoint_cfg_new_windows(void)
+{
+    qemu_simpoint_config_t *c = &qemu_simpoint_cfg;
+
+    c->starts = g_array_new(FALSE, TRUE, sizeof(uint64_t));
+    c->adjusted_starts = g_array_new(FALSE, TRUE, sizeof(uint64_t));
+    c->ends = g_array_new(FALSE, TRUE, sizeof(uint64_t));
+}
+
+static void simpoint_cfg_add_window(uint64_t start, uint64_t adjusted,
+                                    uint64_t end)
+{
+    qemu_simpoint_config_t *c = &qemu_simpoint_cfg;
+
+    g_array_append_val(c->starts, start);
+    g_array_append_val(c->adjusted_starts, adjusted);
+    g_array_append_val(c->ends, end);
+}
+
+static bool simpoint_skip_line(const char *line)
+{
+    return line[0] == '\0' || line[0] == '#';
+}
+
+/* format=pc: "PC COUNT" per line; window starts at the COUNT-th execution. */
+static bool parse_pc_simpoints(gchar **lines, uint64_t warmup, Error **errp)
+{
+    qemu_simpoint_config_t *c = &qemu_simpoint_cfg;
+
+    c->pcs = g_array_new(FALSE, TRUE, sizeof(simpoint_pc_entry_t));
+    for (int i = 0; lines[i] != NULL; i++) {
+        gchar *line = g_strstrip(lines[i]);
+        simpoint_pc_entry_t entry;
+
+        if (simpoint_skip_line(line)) {
+            continue;
+        }
+        if (sscanf(line, "%" SCNx64 " %" SCNu64, &entry.pc,
+                   &entry.execution_count) != 2) {
+            error_setg(errp, "Invalid PC SimPoint line (want 'PC COUNT'): %s",
+                       line);
+            return false;
+        }
+        g_array_append_val(c->pcs, entry);
+    }
+    fprintf(stderr, "Loaded %u PC-based SimPoints\n", c->pcs->len);
+    if (warmup > 0) {
+        fprintf(stderr, "Warning: warmup is ignored for PC-based SimPoints\n");
+    }
+    return true;
+}
+
+/* format=interval: one interval number per line, strictly increasing. */
+static bool parse_interval_simpoints(gchar **lines, uint64_t warmup,
+                                     Error **errp)
+{
+    uint64_t interval = qemu_simpoint_cfg.interval;
+    uint64_t prev_end = 0;
+    bool first = true;
+    uint64_t prev_num = 0;
+
+    simpoint_cfg_new_windows();
+    for (int i = 0; lines[i] != NULL; i++) {
+        gchar *line = g_strstrip(lines[i]);
+        uint64_t num, start, adjusted;
+
+        if (simpoint_skip_line(line)) {
+            continue;
+        }
+        if (sscanf(line, "%" SCNu64, &num) != 1) {
+            error_setg(errp, "Invalid SimPoint line: %s", line);
+            return false;
+        }
+        if (!first && num <= prev_num) {
+            error_setg(errp, "SimPoints file must list intervals in strictly "
+                       "increasing order (sort it, e.g. 'sort -n'): %s", line);
+            return false;
+        }
+        start = num * interval;
+        adjusted = start;
+        if (warmup > 0) {
+            /* Warmup never reaches back into the previous window. */
+            uint64_t gap = start - prev_end;
+            adjusted = warmup > gap ? prev_end : start - warmup;
+        }
+        simpoint_cfg_add_window(start, adjusted, start + interval);
+        prev_end = start + interval;
+        prev_num = num;
+        first = false;
+    }
+    fprintf(stderr, "Loaded %u interval-based SimPoints\n",
+            qemu_simpoint_cfg.starts->len);
+    return true;
+}
+
+/*
+ * format=range: "START END" per line (END exclusive), increasing and
+ * non-overlapping. Used for windows mapped from another binary, whose starts
+ * and lengths are not multiples of the interval.
+ */
+static bool parse_range_simpoints(gchar **lines, uint64_t warmup, Error **errp)
+{
+    uint64_t prev_end = 0;
+
+    simpoint_cfg_new_windows();
+    for (int i = 0; lines[i] != NULL; i++) {
+        gchar *line = g_strstrip(lines[i]);
+        uint64_t start, end, adjusted;
+
+        if (simpoint_skip_line(line)) {
+            continue;
+        }
+        if (sscanf(line, "%" SCNu64 " %" SCNu64, &start, &end) != 2 ||
+            end <= start) {
+            error_setg(errp, "Invalid range line (want 'START END', "
+                       "END > START): %s", line);
+            return false;
+        }
+        if (qemu_simpoint_cfg.starts->len && start < prev_end) {
+            error_setg(errp, "Range windows must be increasing and "
+                       "non-overlapping: %s", line);
+            return false;
+        }
+        adjusted = start;
+        if (warmup > 0) {
+            uint64_t gap = start - prev_end;
+            adjusted = warmup > gap ? prev_end : start - warmup;
+        }
+        simpoint_cfg_add_window(start, adjusted, end);
+        prev_end = end;
+    }
+    fprintf(stderr, "Loaded %u range SimPoints\n",
+            qemu_simpoint_cfg.starts->len);
+    return true;
+}
+
+void qemu_set_simpoints(const char *arg, Error **errp)
+{
+    qemu_simpoint_config_t *c = &qemu_simpoint_cfg;
+    g_auto(GStrv) args = g_strsplit(arg, ",", -1);
+    g_autoptr(GError) err = NULL;
+    g_autofree char *filename = NULL;
+    g_autofree char *format = g_strdup("interval");
+    g_autofree char *contents = NULL;
+    g_autofree char *bbv_path = NULL;
+    g_autofree char *bbv_key = NULL;
+    g_auto(GStrv) lines = NULL;
+    uint64_t interval = 1000000000;
+    uint64_t warmup = 0;
+    uint64_t start_pc = 0;
+    bool process_filter = false;
+    bool ok;
+
+    for (int i = 0; args[i]; i++) {
+        g_auto(GStrv) kv = g_strsplit(args[i], "=", 2);
+
+        if (!kv[0] || !kv[0][0]) {
+            continue;
+        }
+        if (!kv[1]) {
+            error_setg(errp, "-simpoints: missing value for '%s'", kv[0]);
+            return;
+        }
+        if (!strcmp(kv[0], "file")) {
+            g_free(filename);
+            filename = g_strdup(kv[1]);
+        } else if (!strcmp(kv[0], "interval")) {
+            if (qemu_strtou64(kv[1], NULL, 10, &interval) || interval == 0) {
+                error_setg(errp, "-simpoints: invalid interval '%s'", kv[1]);
+                return;
+            }
+        } else if (!strcmp(kv[0], "warmup")) {
+            if (qemu_strtou64(kv[1], NULL, 10, &warmup)) {
+                error_setg(errp, "-simpoints: invalid warmup '%s'", kv[1]);
+                return;
+            }
+        } else if (!strcmp(kv[0], "format")) {
+            if (strcmp(kv[1], "interval") && strcmp(kv[1], "pc") &&
+                strcmp(kv[1], "range")) {
+                error_setg(errp, "-simpoints: invalid format '%s' "
+                           "(interval|pc|range)", kv[1]);
+                return;
+            }
+            g_free(format);
+            format = g_strdup(kv[1]);
+        } else if (!strcmp(kv[0], "start_pc")) {
+            if (qemu_strtou64(kv[1], NULL, 0, &start_pc)) {
+                error_setg(errp, "-simpoints: invalid start_pc '%s'", kv[1]);
+                return;
+            }
+        } else if (!strcmp(kv[0], "bbv")) {
+            g_free(bbv_path);
+            bbv_path = g_strdup(kv[1]);
+        } else if (!strcmp(kv[0], "bbvkey")) {
+            if (strcmp(kv[1], "start") && strcmp(kv[1], "end") &&
+                strcmp(kv[1], "startend") && strcmp(kv[1], "all")) {
+                error_setg(errp, "-simpoints: invalid bbvkey '%s' "
+                           "(start|end|startend|all)", kv[1]);
+                return;
+            }
+            g_free(bbv_key);
+            bbv_key = g_strdup(kv[1]);
+        } else if (!strcmp(kv[0], "filter")) {
+            if (!strcmp(kv[1], "process")) {
+                process_filter = true;
+            } else if (!strcmp(kv[1], "none")) {
+                process_filter = false;
+            } else {
+                error_setg(errp, "-simpoints: invalid filter '%s' "
+                           "(process|none)", kv[1]);
+                return;
+            }
+        } else {
+            error_setg(errp, "-simpoints: unknown option '%s'", kv[0]);
+            return;
+        }
+    }
+
+    if (bbv_path && filename) {
+        error_setg(errp, "-simpoints: bbv= (profiling) and file= (tracing) "
+                   "are separate runs; give one of them");
+        return;
+    }
+    if (!filename && !bbv_path) {
+        error_setg(errp, "-simpoints: give file= or bbv=");
+        return;
+    }
+    if (bbv_path && HOST_LONG_BITS != 64) {
+        error_setg(errp, "-simpoints: bbv= needs a 64-bit host");
+        return;
+    }
+    if (process_filter && start_pc == 0) {
+        /*
+         * The process is identified when it reaches start_pc. The SimPoint
+         * start instruction is no substitute: qtrace issues it before exec,
+         * and exec gives the process a new address space.
+         */
+        error_setg(errp, "-simpoints: filter=process needs start_pc");
+        return;
+    }
+    if (filename &&
+        !g_file_get_contents(filename, &contents, NULL, &err)) {
+        error_setg(errp, "-simpoints: cannot read %s: %s", filename,
+                   err->message);
+        return;
+    }
+
+    simpoint_cfg_clear();
+    c->interval = interval;
+    c->start_pc = start_pc;
+    c->process_filter = process_filter;
+    g_free(c->bbv_path);
+    c->bbv_path = NULL;
+    g_free(c->bbv_key);
+    c->bbv_key = g_steal_pointer(&bbv_key);
+
+    if (process_filter) {
+        fprintf(stderr, "SimPoint filter: only the process that reaches "
+                "start_pc is counted and traced\n");
+    }
+
+    if (bbv_path) {
+        /* No windows: count from start_pc and write one BBV per interval. */
+        c->bbv_path = g_steal_pointer(&bbv_path);
+        simpoint_cfg_new_windows();
+        fprintf(stderr, "SimPoint BBV profiling: interval %" PRIu64
+                ", output %s\n", interval, c->bbv_path);
+        return;
+    }
+
+    lines = g_strsplit(contents, "\n", -1);
+    if (!strcmp(format, "pc")) {
+        ok = parse_pc_simpoints(lines, warmup, errp);
+    } else if (!strcmp(format, "range")) {
+        ok = parse_range_simpoints(lines, warmup, errp);
+    } else {
+        ok = parse_interval_simpoints(lines, warmup, errp);
+    }
+    if (!ok) {
+        simpoint_cfg_clear();
+        return;
+    }
+    if (start_pc != 0) {
+        fprintf(stderr, "SimPoint counting starts at start_pc 0x%" PRIx64
+                "\n", start_pc);
+    }
+}
+#endif /* CONFIG_TCG_LOG_INSTR */
+
 /* Returns true if addr is in our debug filter or no filter defined
  */
 bool qemu_log_in_addr_range(uint64_t addr)

@@ -341,6 +341,71 @@ To see which mode a running QEMU chose, start it with
 `CPU <n>/TCG`, one per hart, and under round-robin there is a single
 `ALL CPUs/TCG`.
 
+### Instruction traces for ChampSim
+
+`-d instr` writes an instruction trace in the format chosen by
+`-cheri-trace-format`:
+
+| Format | Record | Read by |
+| --- | --- | --- |
+| `text` (default) | one line per instruction | people |
+| `cvtrace` | CHERI binary trace | CHERI trace tools |
+| `champsim` | 64-byte `input_instr` | stock ChampSim |
+| `champsimcheri` | 128-byte `cheri_instr` | ChampSim-Cheri |
+
+A `cheri_instr` record is an `input_instr` followed by the capability that
+authorised the memory access (DDC for integer-mode code) and the first
+tagged capability the instruction loaded or stored. The two ChampSim formats
+match the ones in
+[Charles-E-Williams/cheribsd](https://github.com/Charles-E-Williams/cheribsd),
+so its ChampSim-Cheri and Tracing-Scripts read them unchanged.
+
+```sh
+qemu-system-riscv64xcheri ... -d instr -cheri-trace-format champsimcheri -D run.trace
+```
+
+Integer loads and stores used to be missing from every trace format:
+TCG's inline fast path never reached the logging helpers. They are now
+logged when the translation block is generated with logging on, so turning
+tracing off costs nothing.
+
+Only CHERI-RISC-V fills in register operands and branch types. Morello gets
+the memory accesses but records no operands.
+
+### SimPoint
+
+`-simpoints` limits tracing to SimPoint windows, so a long benchmark produces
+a few short traces instead of one huge one. It needs `-smp 1`. There are two
+passes, both started by the SimPoint marker instruction
+(`slti zero, zero, 0x3b`, which `qtrace -s exec` issues) and counting user
+instructions from `start_pc`:
+
+```sh
+# 1. Profile: one basic block vector per interval, for the SimPoint tool.
+qemu-system-riscv64xcheri ... -smp 1 \
+    -simpoints bbv=prog.bb,interval=100000000,start_pc=0x10a40
+
+# 2. Trace the windows SimPoint picked: simpoint_<i>.trace in the current
+#    directory, then QEMU shuts down.
+qemu-system-riscv64xcheri ... -smp 1 -cheri-trace-format champsimcheri \
+    -simpoints file=prog.simpts,interval=100000000,warmup=10000000,start_pc=0x10a40
+```
+
+- `format=interval` (default) reads SimPoint's own `.simpts` output.
+  `format=range` reads `START END` instruction counts. `format=pc` reads
+  `PC COUNT` pairs: a window starts when PC executes for the COUNT-th time,
+  counted from 0 as the fork's `pc_counter` plugin writes it.
+- `filter=process` (default) counts only the process whose page table was
+  live at `start_pc`. Use `filter=none` for bare-metal code.
+- Counting runs at full speed: an inline countdown is charged per
+  translation block and exits only at a window edge. Windows begin on the
+  exact instruction, warmup included.
+- In `champsimcheri` format, each window opens with one record per tagged
+  capability in the process's memory (`cap_op` = PRESIMPOINT), so the
+  simulator starts with the right tags.
+- `slti zero, zero, 0x3e` stops counting early and closes the BBV or trace
+  file. The guest keeps running.
+
 ## Not done yet
 
 - Rebasing onto QEMU 11.

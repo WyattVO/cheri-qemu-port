@@ -37,6 +37,7 @@
 #include "internal-common.h"
 #include "tcg/perf.h"
 #include "tcg/insn-start-words.h"
+#include "exec/log_instr.h"
 
 TBContext tb_ctx;
 
@@ -196,6 +197,12 @@ void cpu_restore_state_from_tb(CPUState *cpu, TranslationBlock *tb,
          */
         cpu->neg.icount_decr.u16.low += insns_left;
     }
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (tb->simpoint_countdown) {
+        /* Same idea for the SimPoint countdown and the built-in BBVs. */
+        qemu_simpoint_unwind_tb(cpu, tb, tb->icount - insns_left);
+    }
+#endif
 
     cpu->cc->tcg_ops->restore_state_to_opc(cpu, tb, data);
 }

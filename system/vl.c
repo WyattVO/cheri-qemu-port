@@ -3657,6 +3657,10 @@ void qemu_init(int argc, char **argv)
                     qemu_log_instr_set_format(QLI_FMT_TEXT);
                 } else if (strcmp(optarg, "cvtrace") == 0) {
                     qemu_log_instr_set_format(QLI_FMT_CVTRACE);
+                } else if (strcmp(optarg, "champsim") == 0) {
+                    qemu_log_instr_set_format(QLI_FMT_CHAMPSIM);
+                } else if (strcmp(optarg, "champsimcheri") == 0) {
+                    qemu_log_instr_set_format(QLI_FMT_CHAMPSIMCHERI);
                 } else {
                     printf("Invalid choice for cheri-trace-format: '%s'\n", optarg);
                     exit(1);
@@ -3664,6 +3668,9 @@ void qemu_init(int argc, char **argv)
                 break;
             case QEMU_OPTION_cheri_trace_buffer_size:
                 qemu_log_instr_set_buffer_size(strtoul(optarg, NULL, 0));
+                break;
+            case QEMU_OPTION_simpoints:
+                qemu_set_simpoints(optarg, &error_fatal);
                 break;
 #endif /* CONFIG_TCG_LOG_INSTR */
             case QEMU_OPTION_cheri_c2e_on_unrepresentable:

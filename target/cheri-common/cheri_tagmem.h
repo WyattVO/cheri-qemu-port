@@ -383,6 +383,13 @@ void *cheri_tagmem_for_addr(CPUArchState *env, target_ulong vaddr,
  * Fetch a single tag for use by the debug stub.
  */
 bool cheri_tag_get_debug(RAMBlock *ram, ram_addr_t ram_offset);
+
+/*
+ * SimPoint capability snapshot: tags of one guest-physical page, see
+ * cheri_tagmem.c.
+ */
+bool cheri_tag_read_phys_page(CPUState *cs, hwaddr page_pa,
+                              unsigned long *tags, uint8_t **host);
 #else /* !TARGET_CHERI */
 
 #define cheri_tag_locks_exception_thrown(...)

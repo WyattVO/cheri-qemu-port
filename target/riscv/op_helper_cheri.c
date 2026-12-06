@@ -49,6 +49,7 @@
 
 #include "cheri-helper-utils.h"
 #include "cheri_tagmem.h"
+#include "exec/log_instr.h"
 #ifndef TARGET_CHERI
 #error TARGET_CHERI must be set
 #endif
@@ -373,6 +374,11 @@ void HELPER(amoswap_cap)(CPUArchState *env, uint32_t dest_reg,
     }
     const cap_register_t *cbp = get_load_store_base_cap(env, addr_reg);
 
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (qemu_log_instr_enabled(env)) {
+        qemu_log_instr_mem_auth_cap(env, cbp, addr_reg);
+    }
+#endif
     if (!cbp->cr_tag) {
         raise_cheri_exception(env, CapEx_TagViolation, addr_reg);
     } else if (!cap_is_unsealed(cbp)) {
@@ -440,6 +446,11 @@ static void lr_c_impl(CPUArchState *env, uint32_t dest_reg, uint32_t auth_reg,
                       target_ulong addr, uintptr_t _host_return_address)
 {
     const cap_register_t *cbp = get_load_store_base_cap(env, auth_reg);
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (qemu_log_instr_enabled(env)) {
+        qemu_log_instr_mem_auth_cap(env, cbp, auth_reg);
+    }
+#endif
     if (!cbp->cr_tag) {
         raise_cheri_exception(env, CapEx_TagViolation, auth_reg);
     } else if (!cap_is_unsealed(cbp)) {
@@ -511,6 +522,11 @@ static target_ulong sc_c_impl(CPUArchState *env, uint32_t addr_reg,
 {
     const cap_register_t *auth_cap = get_load_store_base_cap(env, addr_reg);
 
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (qemu_log_instr_enabled(env)) {
+        qemu_log_instr_mem_auth_cap(env, auth_cap, addr_reg);
+    }
+#endif
     if (!auth_cap->cr_tag) {
         raise_cheri_exception(env, CapEx_TagViolation, addr_reg);
     } else if (!cap_is_unsealed(auth_cap)) {
@@ -577,6 +593,16 @@ static target_ulong sc_c_impl(CPUArchState *env, uint32_t addr_reg,
     load_cap_from_memory_raw_tag(env, &current_pesbt, &current_cursor, addr_reg,
                                  auth_cap, addr, _host_return_address, NULL,
                                  false, &current_tag);
+#ifdef CONFIG_TCG_LOG_INSTR
+    /*
+     * The compare-read is how QEMU emulates the reservation check, not an
+     * architectural access: keep it out of the trace so SC.C shows only
+     * its store (or no access at all if it fails).
+     */
+    if (qemu_log_instr_enabled(env)) {
+        qemu_log_instr_drop_last_mem(env);
+    }
+#endif
 
     store_fails = current_cursor != env->load_val ||
                   current_pesbt != env->load_pesbt ||

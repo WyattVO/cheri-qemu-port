@@ -229,6 +229,7 @@ static bool gen_branch(DisasContext *ctx, arg_b *a, TCGCond cond)
     ctx->pc_save = orig_pc_save;
 
     gen_set_label(l); /* branch taken */
+    gen_riscv_log_branch_taken(ctx);
 
     if (!riscv_cpu_allow_16bit_insn(ctx->cfg_ptr,
                                     ctx->priv_ver,
@@ -590,6 +591,16 @@ static bool trans_slti(DisasContext *ctx, arg_slti *a)
             break;
         case 0x2e:
             gen_helper_qemu_log_instr_stop(tcg_env, tpc);
+            ctx->base.is_jmp = DISAS_NORETURN;
+            break;
+        case 0x3b:
+            /* SimPoint start (qtrace -s) */
+            gen_helper_qemu_log_instr_simpoint_start(tcg_env, tpc);
+            ctx->base.is_jmp = DISAS_NORETURN;
+            break;
+        case 0x3e:
+            /* SimPoint stop */
+            gen_helper_qemu_log_instr_simpoint_stop(tcg_env, tpc);
             ctx->base.is_jmp = DISAS_NORETURN;
             break;
         }

@@ -387,6 +387,8 @@ DEF_HELPER_FLAGS_3(log_value, TCG_CALL_NO_WG, void, env, cptr, i64)
 DEF_HELPER_FLAGS_2(qemu_log_instr_start, TCG_CALL_NO_WG, void, env, tl)
 DEF_HELPER_FLAGS_2(qemu_log_instr_user_start, TCG_CALL_NO_WG, void, env, tl)
 DEF_HELPER_FLAGS_2(qemu_log_instr_stop, TCG_CALL_NO_WG, void, env, tl)
+DEF_HELPER_FLAGS_2(qemu_log_instr_simpoint_start, TCG_CALL_NO_WG, void, env, tl)
+DEF_HELPER_FLAGS_2(qemu_log_instr_simpoint_stop, TCG_CALL_NO_WG, void, env, tl)
 DEF_HELPER_FLAGS_4(qemu_log_instr_load64, TCG_CALL_NO_WG, void, env,
                    cap_checked_ptr, i64, memop_idx)
 DEF_HELPER_FLAGS_4(qemu_log_instr_store64, TCG_CALL_NO_WG, void, env,

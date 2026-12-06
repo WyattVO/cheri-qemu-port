@@ -281,7 +281,82 @@ void qemu_log_instr_ld_cap(CPUArchState *env, target_ulong addr,
  */
 void qemu_log_instr_st_cap(CPUArchState *env, target_ulong addr,
                            const cap_register_t *value);
+
+/*
+ * Log the capability (register @regnum, or DDC) that authorised the
+ * memory access of the current instruction. Recorded by the
+ * champsimcheri format.
+ */
+void qemu_log_instr_mem_auth_cap(CPUArchState *env,
+                                 const cap_register_t *auth,
+                                 uint32_t regnum);
 #endif
+
+/*
+ * Record the register operands and branch kind of the current instruction,
+ * packed as described for QLI_OP_REG in qemu/log_instr.h. Used by the
+ * ChampSim trace formats.
+ */
+void qemu_log_instr_operands(CPUArchState *env, uint64_t ops);
+
+/*
+ * Record that the current conditional branch was taken.
+ */
+void qemu_log_instr_branch_taken(CPUArchState *env);
+
+/*
+ * Forget the last memory access recorded for the current instruction, for
+ * emulator-internal accesses that are not architectural (e.g. the
+ * compare-read SC.C uses to check its reservation).
+ */
+void qemu_log_instr_drop_last_mem(CPUArchState *env);
+
+/*
+ * SimPoint support (-simpoints), implemented in accel/tcg/log_instr.c.
+ *
+ * In COUNTING mode user-mode TBs carry an inline countdown check: the TB's
+ * retired-instruction count is subtracted from qemu_simpoint_countdown at TB
+ * entry, and the TB exits with TB_EXIT_REQUESTED instead when that would go
+ * negative; qemu_simpoint_handle_countdown_exit() then takes over.
+ */
+extern int32_t qemu_simpoint_countdown;
+/* Built-in BBV: all ones while counting our program, else 0. */
+extern uint64_t qemu_simpoint_bbv_mask;
+
+/* SimPoint start / stop instructions (slti zero, zero, 0x3b / 0x3e). */
+void qemu_log_instr_simpoint_start(CPUArchState *env, target_ulong pc);
+void qemu_log_instr_simpoint_stop(CPUArchState *env, target_ulong pc);
+
+/* Waiting for or stepping to start_pc: TBs must not be chained. */
+bool qemu_simpoint_seeking_start_pc(void);
+/* After each TB while stepping: keep using 1-insn TBs until start_pc. */
+void qemu_simpoint_step_to_start_pc(CPUArchState *env);
+/* Waiting for start_pc and it lies inside this TB? */
+bool qemu_simpoint_tb_contains_start_pc(vaddr tb_pc, uint32_t tb_size);
+/* Switch to 1-insn TBs to land exactly on start_pc. */
+void qemu_simpoint_enter_stepping(CPUArchState *env);
+/* Before a TB runs: handle reaching start_pc; true = exit and retranslate. */
+bool qemu_simpoint_at_start_pc(CPUArchState *env, vaddr tb_pc);
+/* After a page-table base write: filter=process pause/resume. */
+void qemu_simpoint_address_space_changed(CPUArchState *env);
+/* Should the TB being translated carry the inline countdown check? */
+bool qemu_simpoint_tb_needs_countdown(CPUArchState *env, uint32_t cflags);
+/*
+ * A countdown TB is left at instruction @insn_idx, which did not complete;
+ * give back what was charged from there on.
+ */
+void qemu_simpoint_unwind_tb(CPUState *cpu, TranslationBlock *tb,
+                             int insn_idx);
+/* Built-in BBV, translation time: counter cell for a TB at @pc, or NULL. */
+uint64_t *qemu_simpoint_bbv_counter(uint64_t pc);
+/* Built-in BBV, translation time: TB done, last insn at @last_pc. */
+void *qemu_simpoint_bbv_tb_done(uint64_t last_pc);
+/*
+ * A TB exited with TB_EXIT_REQUESTED: if that was the SimPoint countdown,
+ * handle it (refill, shorten the next TB to the boundary, or act on the
+ * stop) and return true.
+ */
+bool qemu_simpoint_handle_countdown_exit(CPUState *cpu, TranslationBlock *tb);
 
 /*
  * Log instruction pc and opcode.
@@ -322,6 +397,36 @@ void qemu_log_instr_evt(CPUArchState *env, uint16_t fn, target_ulong arg0,
 void qemu_log_instr_extra(CPUArchState *env, const char *msg, ...);
 
 #else /* ! CONFIG_TCG_LOG_INSTR */
+static inline bool qemu_simpoint_seeking_start_pc(void) { return false; }
+static inline void qemu_simpoint_step_to_start_pc(CPUArchState *env) {}
+static inline bool qemu_simpoint_tb_contains_start_pc(vaddr tb_pc,
+                                                      uint32_t tb_size)
+{
+    return false;
+}
+static inline void qemu_simpoint_enter_stepping(CPUArchState *env) {}
+static inline bool qemu_simpoint_at_start_pc(CPUArchState *env, vaddr tb_pc)
+{
+    return false;
+}
+static inline void qemu_simpoint_address_space_changed(CPUArchState *env) {}
+static inline bool qemu_simpoint_tb_needs_countdown(CPUArchState *env,
+                                                    uint32_t cflags)
+{
+    return false;
+}
+static inline void qemu_simpoint_unwind_tb(CPUState *cpu,
+                                           TranslationBlock *tb,
+                                           int insn_idx) {}
+static inline bool qemu_simpoint_handle_countdown_exit(CPUState *cpu,
+                                                       TranslationBlock *tb)
+{
+    return false;
+}
+#define qemu_log_instr_operands(...)
+#define qemu_log_instr_branch_taken(...)
+#define qemu_log_instr_drop_last_mem(...)
+#define qemu_log_instr_mem_auth_cap(...)
 #define	qemu_log_instr_enabled(cpu) false
 #define	qemu_log_instr_start(env, mode, pc)
 #define	qemu_log_instr_stop(env, mode, pc)

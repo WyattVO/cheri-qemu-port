@@ -4474,6 +4474,9 @@ static RISCVException write_satp(CPURISCVState *env, int csrno,
     }
 
     env->satp = legalize_xatp(env, env->satp, val);
+#ifdef CONFIG_TCG_LOG_INSTR
+    qemu_simpoint_address_space_changed(env);
+#endif
     return RISCV_EXCP_NONE;
 }
 

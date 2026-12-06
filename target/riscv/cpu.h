@@ -950,6 +950,11 @@ void riscv_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
                                      int mmu_idx, MemTxAttrs attrs,
                                      MemTxResult response, uintptr_t retaddr);
 hwaddr riscv_cpu_get_phys_page_debug(CPUState *cpu, vaddr addr);
+#ifdef TARGET_RISCV64
+typedef void (*riscv_user_page_cb)(void *opaque, target_ulong va, hwaddr pa);
+bool riscv_cpu_for_each_user_page(CPURISCVState *env, riscv_user_page_cb cb,
+                                  void *opaque);
+#endif
 bool riscv_cpu_exec_interrupt(CPUState *cs, int interrupt_request);
 void riscv_cpu_swap_hypervisor_regs(CPURISCVState *env, bool hs_mode_trap);
 int riscv_cpu_claim_interrupts(RISCVCPU *cpu, uint64_t interrupts);

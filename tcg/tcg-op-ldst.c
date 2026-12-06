@@ -90,6 +90,69 @@ static void check_max_alignment(unsigned a_bits)
     }
 }
 
+#ifdef CONFIG_TCG_LOG_INSTR
+/*
+ * Instruction logging of inline (TCG) integer loads and stores. Accesses
+ * that go through the cpu_ld* / cpu_st* helpers are logged there
+ * (accel/tcg/ldst_common.c.inc); the inline fast path never calls out, so
+ * the access is logged here, in TBs translated with logging enabled only.
+ */
+#define log_mem_enabled() unlikely(tcg_ctx->log_instr_enabled)
+
+/*
+ * Copy of the guest address for the log. Loads need it: the destination may
+ * be the same temp as the address.
+ */
+static TCGv log_mem_addr_copy(TCGTemp *addr)
+{
+#if TARGET_LONG_BITS == 64
+    TCGv_i64 t = tcg_temp_ebb_new_i64();
+
+    if (tcg_ctx->addr_type == TCG_TYPE_I32) {
+        tcg_gen_extu_i32_i64(t, temp_tcgv_i32(addr));
+    } else {
+        tcg_gen_mov_i64(t, temp_tcgv_i64(addr));
+    }
+#else
+    TCGv_i32 t = tcg_temp_ebb_new_i32();
+
+    tcg_gen_mov_i32(t, temp_tcgv_i32(addr));
+#endif
+    return t;
+}
+
+static void log_mem_addr_free(TCGv t)
+{
+#if TARGET_LONG_BITS == 64
+    tcg_temp_free_i64(t);
+#else
+    tcg_temp_free_i32(t);
+#endif
+}
+
+static void log_mem_i32(bool store, TCGv addr, TCGv_i32 val, MemOpIdx oi)
+{
+    TCGv_i32 toi = tcg_constant_i32(oi);
+
+    if (store) {
+        gen_helper_qemu_log_instr_store32(tcg_env, (TCGv_cap_checked_ptr)addr, val, toi);
+    } else {
+        gen_helper_qemu_log_instr_load32(tcg_env, (TCGv_cap_checked_ptr)addr, val, toi);
+    }
+}
+
+static void log_mem_i64(bool store, TCGv addr, TCGv_i64 val, MemOpIdx oi)
+{
+    TCGv_i32 toi = tcg_constant_i32(oi);
+
+    if (store) {
+        gen_helper_qemu_log_instr_store64(tcg_env, (TCGv_cap_checked_ptr)addr, val, toi);
+    } else {
+        gen_helper_qemu_log_instr_load64(tcg_env, (TCGv_cap_checked_ptr)addr, val, toi);
+    }
+}
+#endif /* CONFIG_TCG_LOG_INSTR */
+
 static MemOp tcg_canonicalize_memop(MemOp op, bool is64, bool st)
 {
     unsigned a_bits = memop_alignment_bits(op);
@@ -316,6 +379,9 @@ static void tcg_gen_qemu_ld_i32_int(TCGv_i32 val, TCGTemp *addr,
         oi = make_memop_idx(memop, idx);
     }
 
+#ifdef CONFIG_TCG_LOG_INSTR
+    TCGv log_addr = log_mem_enabled() ? log_mem_addr_copy(addr) : NULL;
+#endif
     addr_new = tci_extend_addr(addr);
     copy_addr = plugin_maybe_preserve_addr(addr);
     gen_ldst1(INDEX_op_qemu_ld, TCG_TYPE_I32, tcgv_i32_temp(val), addr_new, oi);
@@ -337,6 +403,12 @@ static void tcg_gen_qemu_ld_i32_int(TCGv_i32 val, TCGTemp *addr,
             g_assert_not_reached();
         }
     }
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (log_addr) {
+        log_mem_i32(false, log_addr, val, orig_oi);
+        log_mem_addr_free(log_addr);
+    }
+#endif
 }
 
 void tcg_gen_qemu_ld_i32_chk(TCGv_i32 val, TCGTemp *addr, TCGArg idx,
@@ -350,6 +422,7 @@ void tcg_gen_qemu_ld_i32_chk(TCGv_i32 val, TCGTemp *addr, TCGArg idx,
 static void tcg_gen_qemu_st_i32_int(TCGv_i32 val, TCGTemp *addr,
                                     TCGArg idx, MemOp memop)
 {
+    TCGv_i32 orig_val = val;
     TCGv_i32 swap = NULL;
     MemOpIdx orig_oi, oi;
     TCGTemp *addr_new;
@@ -379,6 +452,15 @@ static void tcg_gen_qemu_st_i32_int(TCGv_i32 val, TCGTemp *addr,
     gen_ldst1(INDEX_op_qemu_st, TCG_TYPE_I32, tcgv_i32_temp(val), addr_new, oi);
     plugin_gen_mem_callbacks_i32(val, NULL, addr, orig_oi, QEMU_PLUGIN_MEM_W);
     maybe_free_addr(addr, addr_new);
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (log_mem_enabled()) {
+        /* The value as given, before any byte swap for the host. */
+        TCGv log_addr = log_mem_addr_copy(addr);
+
+        log_mem_i32(true, log_addr, orig_val, orig_oi);
+        log_mem_addr_free(log_addr);
+    }
+#endif
 
     if (swap) {
         tcg_temp_free_i32(swap);
@@ -424,6 +506,9 @@ static void tcg_gen_qemu_ld_i64_int(TCGv_i64 val, TCGTemp *addr,
         oi = make_memop_idx(memop, idx);
     }
 
+#ifdef CONFIG_TCG_LOG_INSTR
+    TCGv log_addr = log_mem_enabled() ? log_mem_addr_copy(addr) : NULL;
+#endif
     addr_new = tci_extend_addr(addr);
     copy_addr = plugin_maybe_preserve_addr(addr);
     gen_ld_i64(val, addr_new, oi);
@@ -449,6 +534,12 @@ static void tcg_gen_qemu_ld_i64_int(TCGv_i64 val, TCGTemp *addr,
             g_assert_not_reached();
         }
     }
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (log_addr) {
+        log_mem_i64(false, log_addr, val, orig_oi);
+        log_mem_addr_free(log_addr);
+    }
+#endif
 }
 
 void tcg_gen_qemu_ld_i64_chk(TCGv_i64 val, TCGTemp *addr, TCGArg idx,
@@ -462,6 +553,7 @@ void tcg_gen_qemu_ld_i64_chk(TCGv_i64 val, TCGTemp *addr, TCGArg idx,
 static void tcg_gen_qemu_st_i64_int(TCGv_i64 val, TCGTemp *addr,
                                     TCGArg idx, MemOp memop)
 {
+    TCGv_i64 orig_val = val;
     TCGv_i64 swap = NULL;
     MemOpIdx orig_oi, oi;
     TCGTemp *addr_new;
@@ -499,6 +591,15 @@ static void tcg_gen_qemu_st_i64_int(TCGv_i64 val, TCGTemp *addr,
     gen_st_i64(val, addr_new, oi);
     plugin_gen_mem_callbacks_i64(val, NULL, addr, orig_oi, QEMU_PLUGIN_MEM_W);
     maybe_free_addr(addr, addr_new);
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (log_mem_enabled()) {
+        /* The value as given, before any byte swap for the host. */
+        TCGv log_addr = log_mem_addr_copy(addr);
+
+        log_mem_i64(true, log_addr, orig_val, orig_oi);
+        log_mem_addr_free(log_addr);
+    }
+#endif
 
     if (swap) {
         tcg_temp_free_i64(swap);
@@ -970,9 +1071,27 @@ static void tcg_gen_atomic_cmpxchg_i32_int(TCGv_i32 retv, TCGTemp *addr,
     tcg_debug_assert(gen != NULL);
 
     oi = make_memop_idx(memop & ~MO_SIGN, idx);
+#ifdef CONFIG_TCG_LOG_INSTR
+    TCGv log_addr = log_mem_enabled() ? log_mem_addr_copy(addr) : NULL;
+    TCGv_i32 log_new = NULL;
+    if (log_addr) {
+        /* Stored value: newv if the comparison succeeds, else unchanged. */
+        log_new = tcg_temp_ebb_new_i32();
+        tcg_gen_ext_i32(log_new, cmpv, memop & MO_SIZE);
+    }
+#endif
     a64 = maybe_extend_addr64(addr);
     gen(retv, tcg_env, a64, cmpv, newv, tcg_constant_i32(oi));
     maybe_free_addr64(a64);
+#ifdef CONFIG_TCG_LOG_INSTR
+    if (log_addr) {
+        tcg_gen_movcond_i32(TCG_COND_EQ, log_new, retv, log_new, newv, retv);
+        log_mem_i32(false, log_addr, retv, oi);
+        log_mem_i32(true, log_addr, log_new, oi);
+        tcg_temp_free_i32(log_new);
+        log_mem_addr_free(log_addr);
+    }
+#endif
 
     if (memop & MO_SIGN) {
         tcg_gen_ext_i32(retv, retv, memop);
@@ -1050,9 +1169,28 @@ static void tcg_gen_atomic_cmpxchg_i64_int(TCGv_i64 retv, TCGTemp *addr,
         gen = table_cmpxchg[memop & (MO_SIZE | MO_BSWAP)];
         if (gen) {
             MemOpIdx oi = make_memop_idx(memop, idx);
+#ifdef CONFIG_TCG_LOG_INSTR
+            TCGv log_addr = log_mem_enabled() ? log_mem_addr_copy(addr)
+                                              : NULL;
+            TCGv_i64 log_new = NULL;
+            if (log_addr) {
+                log_new = tcg_temp_ebb_new_i64();
+                tcg_gen_mov_i64(log_new, cmpv);
+            }
+#endif
             TCGv_i64 a64 = maybe_extend_addr64(addr);
             gen(retv, tcg_env, a64, cmpv, newv, tcg_constant_i32(oi));
             maybe_free_addr64(a64);
+#ifdef CONFIG_TCG_LOG_INSTR
+            if (log_addr) {
+                tcg_gen_movcond_i64(TCG_COND_EQ, log_new, retv, log_new,
+                                    newv, retv);
+                log_mem_i64(false, log_addr, retv, oi);
+                log_mem_i64(true, log_addr, log_new, oi);
+                tcg_temp_free_i64(log_new);
+                log_mem_addr_free(log_addr);
+            }
+#endif
             return;
         }
 

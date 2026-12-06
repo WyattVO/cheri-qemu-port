@@ -46,10 +46,34 @@ void HELPER(riscv_log_gpr_write)(CPURISCVState *env, uint32_t regnum,
 }
 
 void HELPER(riscv_log_instr)(CPURISCVState *env, target_ulong pc,
-                             uint32_t opcode, uint32_t opcode_size)
+                             uint32_t opcode, uint32_t opcode_size,
+                             uint64_t operands)
 {
     if (qemu_log_instr_enabled(env)) {
         qemu_log_instr_asid(env, cpu_get_asid(env, pc));
         qemu_log_instr(env, pc, (char *)&opcode, opcode_size);
+        qemu_log_instr_operands(env, operands);
     }
 }
+
+void HELPER(riscv_log_branch_taken)(CPURISCVState *env)
+{
+    if (qemu_log_instr_enabled(env)) {
+        qemu_log_instr_branch_taken(env);
+    }
+}
+
+#ifdef TARGET_CHERI
+/*
+ * A DDC-relative (integer mode) access. Its bounds check is inline, or left
+ * out when DDC covers the address space, so no helper records the
+ * authorising capability: record DDC here.
+ */
+void HELPER(riscv_log_auth_ddc)(CPURISCVState *env)
+{
+    if (qemu_log_instr_enabled(env)) {
+        qemu_log_instr_mem_auth_cap(env, cheri_get_ddc(env),
+                                    CHERI_EXC_REGNUM_DDC);
+    }
+}
+#endif

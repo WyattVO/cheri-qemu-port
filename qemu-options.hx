@@ -5254,10 +5254,42 @@ SRST
 ERST
 
 DEF("cheri-trace-format", HAS_ARG, QEMU_OPTION_cheri_trace_format, \
-"-cheri-trace-format [text|cvtrace]     Select CHERI trace mode.\n", QEMU_ARCH_ALL)
+"-cheri-trace-format [text|cvtrace|champsim|champsimcheri]     Select CHERI trace mode.\n", QEMU_ARCH_ALL)
 SRST
 ``-cheri-trace-format type``
-    Set CHERI trace format to <type> (text or cvtrace)
+    Set CHERI trace format to <type>: ``text``, ``cvtrace``, ``champsim``
+    (ChampSim ``input_instr`` records) or ``champsimcheri`` (ChampSim-Cheri
+    ``cheri_instr`` records: ``input_instr`` followed by the authorising and
+    transferred capabilities).
+ERST
+
+DEF("simpoints", HAS_ARG, QEMU_OPTION_simpoints, \
+"-simpoints file=FILE[,interval=N][,warmup=N][,format=interval|pc|range][,start_pc=PC][,filter=process|none]\n"
+"                trace SimPoint windows to simpoint_<i>.trace in the current directory\n"
+"-simpoints bbv=FILE[,interval=N][,start_pc=PC][,filter=process|none][,bbvkey=start|end|startend|all]\n"
+"                write one basic block vector per interval to FILE (gzip)\n", QEMU_ARCH_ALL)
+SRST
+``-simpoints file=FILE[,interval=N][,warmup=N][,format=interval|pc|range][,start_pc=PC][,filter=process|none]``
+    Trace only SimPoint windows. Counting starts when the guest executes
+    the SimPoint start instruction (``slti zero, zero, 0x3b``, issued by
+    ``qtrace -s exec``) and then reaches user-mode PC ``start_pc``. Windows
+    are in retired user-mode instructions. ``format=interval`` (default):
+    FILE lists interval numbers, each window is ``interval`` instructions.
+    ``format=range``: FILE lists ``START END`` instruction counts.
+    ``format=pc``: FILE lists ``PC COUNT`` pairs; a window starts at the
+    COUNT-th execution of PC. ``warmup=N`` starts each window N
+    instructions early. ``filter=process`` counts and traces only the
+    process that reached ``start_pc``. Window i is written to
+    ``simpoint_<i>.trace`` using the ``-cheri-trace-format`` format, and
+    QEMU shuts down after the last window. Needs ``-smp 1``.
+
+``-simpoints bbv=FILE[,interval=N][,start_pc=PC][,filter=process|none][,bbvkey=start|end|startend|all]``
+    Profiling run: write one basic block vector per ``interval``
+    instructions (from ``start_pc``) to FILE, gzip-compressed, in the
+    format the SimPoint tool reads, plus ``FILE.blocks`` (block id to PC)
+    and ``FILE.tail`` (the partial last interval). ``bbvkey`` selects what
+    identifies a block: its first PC (``start``, default), its last PC
+    (``end``), both (``startend``), or all three files (``all``).
 ERST
 
 DEF("cheri-c2e-on-unrepresentable", 0, QEMU_OPTION_cheri_c2e_on_unrepresentable, \

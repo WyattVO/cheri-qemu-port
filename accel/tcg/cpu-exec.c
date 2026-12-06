@@ -409,6 +409,14 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
         cpu_loop_exit(cpu);
     }
 
+    /*
+     * SimPoint: while waiting for or stepping to start_pc every TB must go
+     * through the main loop, see cpu_tb_exec().
+     */
+    if (unlikely(qemu_simpoint_seeking_start_pc())) {
+        return tcg_code_gen_epilogue;
+    }
+
     tb = tb_lookup(cpu, s);
     if (tb == NULL) {
         return tcg_code_gen_epilogue;
@@ -452,6 +460,20 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
         log_cpu_exec(log_pc(cpu, itb), cpu, itb);
     }
 
+    if (unlikely(qemu_simpoint_seeking_start_pc())) {
+        /* SimPoint: land exactly on start_pc before counting. */
+        vaddr pc = log_pc(cpu, itb);
+
+        if (qemu_simpoint_tb_contains_start_pc(pc, itb->size)) {
+            qemu_simpoint_enter_stepping(cpu_env(cpu));
+            cpu_loop_exit(cpu);
+        }
+        if (qemu_simpoint_at_start_pc(cpu_env(cpu), pc)) {
+            /* Retranslate under the new mode. */
+            cpu_loop_exit(cpu);
+        }
+    }
+
     qemu_thread_jit_execute();
     ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
     cpu->neg.can_do_io = true;
@@ -468,6 +490,10 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
     *tb_exit = ret & TB_EXIT_MASK;
 
     trace_exec_tb_exit(last_tb, *tb_exit);
+
+    if (unlikely(qemu_simpoint_seeking_start_pc())) {
+        qemu_simpoint_step_to_start_pc(cpu_env(cpu));
+    }
 
     if (*tb_exit > TB_EXIT_IDX1) {
         /* We didn't start executing this TB (eg because the instruction
@@ -933,7 +959,11 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
     trace_exec_tb(tb, pc);
     tb = cpu_tb_exec(cpu, tb, tb_exit);
     if (*tb_exit != TB_EXIT_REQUESTED) {
-        *last_tb = tb;
+        /*
+         * SimPoint: while waiting for or stepping to start_pc every TB is
+         * checked in cpu_tb_exec(), so don't chain.
+         */
+        *last_tb = unlikely(qemu_simpoint_seeking_start_pc()) ? NULL : tb;
         return;
     }
 
@@ -946,6 +976,15 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
          * cpu_handle_interrupt.  cpu_handle_interrupt will also
          * clear cpu->icount_decr.u16.high.
          */
+        return;
+    }
+
+    /* The SimPoint countdown ran out at the start of this TB. */
+    if (qemu_simpoint_handle_countdown_exit(cpu, tb)
+#ifndef CONFIG_USER_ONLY
+        && !(icount_enabled() && cpu->neg.icount_decr.u16.low < tb->icount)
+#endif
+        ) {
         return;
     }
 
